@@ -1,0 +1,29 @@
+[
+  {
+    "name": "Default placeholder preset",
+    "filters": [
+      {
+        "internal": "blur",
+        "display": "Blur",
+        "properties": {
+          "halfHeight": 14,
+          "halfWidth": 14,
+          "lockAspect": true,
+          "rotate": 0,
+          "shape": 0,
+          "strength": 0
+        }
+      },
+      {
+        "internal": "colortoalpha",
+        "display": "Color to Alpha",
+        "properties": {
+          "targetcolor": {
+            "__qcolor__": "#ffffffff"
+          },
+          "threshold": 100.0
+        }
+      }
+    ]
+  }
+]
