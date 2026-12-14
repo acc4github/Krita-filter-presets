@@ -5,3 +5,8 @@ A Krita Python plugin that implements 'Filter Presets' that can save, edit, and 
 
 
 This is a prototype. I think I addressed all the bugs, but I'm not sure. I'll revisit it later to polish and optimize.
+
+# To do
+- Add visibility toggle in the cue
+- Rename Recording/Edit to Record/Edit/Preview
+- Overall code cleanup, fundamental assessment
