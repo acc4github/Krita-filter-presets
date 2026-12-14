@@ -1,4 +1,4 @@
-# Krita-filter-presets
+# Filter Presets
 A Krita Python plugin that implements 'Filter Presets' that can save, edit, and apply multiple filter chains at once.
 
 <img width="722" height="679" alt="krita_xFh6rv9K8n" src="https://github.com/user-attachments/assets/2a280b67-f809-4750-9dd0-4e3bb9826569" />
