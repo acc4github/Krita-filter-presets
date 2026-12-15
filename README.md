@@ -55,7 +55,6 @@ Select a preset in the preset list, make sure the paint layer you want is active
 - **"Apply This" flattens the layer.** Filters that sample neighboring pixels (blur, edge detection, sharpen) can look slightly different on transparent edges after flatten — this is Krita's behavior, not the plugin's.
 - **"Apply This" is disabled while Record/Edit/Preview is on.** Turn off recording first if you want to apply a different preset to the layer.
 - **Preset order is drag-and-drop.** Drag a preset in the list to reorder. The store is saved after the drop.
-- **Presets are stored as JSON** in `presets.json` next to the plugin. Edit it by hand if you need to; the format is `{"name": "...", "filters": [{"internal": "...", "display": "...", "properties": {...}}]}`.
 
 ## Known limitations
 
