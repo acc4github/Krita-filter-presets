@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE html>
+
+<html xmlns="http://www.w3.org/1999/xhtml">
+<head><title>Filter Presets</title>
+</head>
+<body>
+    <h1>Filter Presets</h1>
+
+    <p>This is a plugin to build, save, and apply presets made of ordered filter stacks. Pick filters from Krita's filter catalog, adjust their parameters in Krita's native dialogs, save the stack as a named preset, and re-apply it to any paint layer in one action.</p>
+
+    <h2>How to use</h2>
+    <p>Select a paint layer, then run <b>Tools &rarr; Scripts &rarr; Filter Presets</b>.</p>
+
+    <h2>Preset list</h2>
+
+    <p><b>Apply This</b><br/>
+    Applies the selected preset's filters to the active paint layer as a single undoable action. Disabled while Record/Edit/Preview is on.</p>
+
+    <p><b>Create a New Preset</b><br/>
+    Adds a new, empty preset to the list.</p>
+
+    <p><b>Rename</b> / <b>Remove</b><br/>
+    Renames or removes the selected preset.</p>
+
+    <p><b>Record/Edit/Preview</b><br/>
+    Turns on recording mode. The plugin targets the paint layer that was active when you ticked the box and puts the preset's filters on that layer as live filter masks. The cue panel below becomes active.</p>
+
+    <h2>Cue (working set)</h2>
+
+    <p>Shows the filters in the current preset, with the top of the stack at the top of the list (matching Krita's layer stack). Drag items to reorder. Untick an item to hide its mask for this session; only ticked items are saved when you click <b>Save the Preset</b>.</p>
+
+    <p><b>Save the Preset</b><br/>
+    Writes the current cue to the selected preset and saves it to <tt>presets.json</tt>.</p>
+
+    <p><b>Remove Selected Filter</b><br/>
+    Removes the selected filter from the cue and its mask from the layer.</p>
+
+    <h2>Filters</h2>
+
+    <p>Lists Krita's filter catalog by category. Select a filter and click <b>Run This Filter</b>.</p>
+
+    <p><b>Run This Filter</b><br/>
+    Creates a temporary filter mask on the target layer, opens Krita's native filter dialog, and captures the settings when the dialog closes. The filter is then added to the cue. Closing the dialog (OK or Cancel) always keeps the filter in the cue; use <b>Remove Selected Filter</b> to drop it.</p>
+
+    <h2>Notes (important)</h2>
+    <ul>
+        <li>Works on 8-bit RGBA paint layers only.</li>
+        <li><b>Apply This flattens the layer.</b> Filters that sample neighboring pixels (blur, edge detection, sharpen) can look slightly different on transparent edges after flatten. This is Krita's behavior.</li>
+        <li>Apply This preserves pre-existing masks on the layer (transparency masks, selection masks, your own filter masks) — they are detached before flatten and reattached afterwards.</li>
+        <li>Apply This is disabled while Record/Edit/Preview is on.</li>
+        <li>Apply This does not work on locked layers, group layers, vector layers, filter layers/masks, or other non-paint-layer nodes.</li>
+        <li>Presets are stored as JSON in <tt>presets.json</tt> next to the plugin.</li>
+        <li>Deleting the recording target layer and then undoing the delete can restore the plugin's temporary filter masks as permanent children of the layer. This is Krita's undo semantics; the plugin has no way to prevent it.</li>
+    </ul>
+
+    <h2>Creator's Note</h2>
+    <p>Plugin by acc4commissions, developed with assistance from Grok 4.7 (xAI) and DeepSeek (DeepSeek-V3).<br/>
+I checked the overall plugin architecture by myself and addressed all the bugs I could find, but the code itself is written by AI for the most part. Use it at your own risk.<br/>
+If you have any questions, bug reports, etc., let me know. &rarr; acc4commissions@gmail.com
+</p>
+
+</body>
+</html>

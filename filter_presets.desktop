@@ -2,6 +2,7 @@
 Type=Service
 ServiceTypes=Krita/PythonPlugin
 X-KDE-Library=filter_presets
+X-Krita-Manual=filter_presets_manual.html
 X-Python-2-Compatible=false
 Name=Filter Presets
 Comment=Apply ordered sequences of native filters as presets.

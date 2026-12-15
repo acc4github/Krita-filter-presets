@@ -1,7 +1,6 @@
-# Filter Presets
-# Clean implementation. Native dialog is used only for parameter editing.
-# On dialog close the step is always kept; remove via "Remove Selected Filter".
-# Checked against official plugin howto and filters lesson.
+# Filter Presets — Krita plugin.
+# Native dialog for editing filter parameters; on close the step is kept.
+# Remove unwanted steps via "Remove Selected Filter".
 
 from krita import *
 from PyQt5.QtWidgets import (
@@ -9,21 +8,22 @@ from PyQt5.QtWidgets import (
     QListWidget, QListWidgetItem, QPushButton, QCheckBox, QLabel,
     QMessageBox, QInputDialog, QFrame, QWidget, QApplication
 )
-from PyQt5.QtCore import Qt, QTimer, QObject, QEvent
-from PyQt5.QtGui import QColor
+from PyQt5.QtCore import Qt, QTimer, QObject, QEvent, QMimeData, QPoint
+from PyQt5.QtGui import QColor, QDrag, QPainter, QPen
 import json
 import os
-
-PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
-PRESETS_PATH = os.path.join(PLUGIN_DIR, "presets.json")
+import uuid
 
 from .filter_catalog import (
     FILTER_CATEGORIES, polish_filter_name, category_for
 )
 
+PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
+PRESETS_PATH = os.path.join(PLUGIN_DIR, "presets.json")
+
 
 def _to_jsonable(value):
-    """Turn Qt objects into plain JSON values."""
+    """Convert Qt values to JSON-safe values."""
     if isinstance(value, QColor):
         return {"__qcolor__": value.name(QColor.HexArgb)}
     if isinstance(value, dict):
@@ -32,12 +32,11 @@ def _to_jsonable(value):
         return [_to_jsonable(v) for v in value]
     if isinstance(value, (str, int, float, bool)) or value is None:
         return value
-    # Last resort: string form so save never fails
     return str(value)
 
 
 def _from_jsonable(value):
-    """Turn stored color markers back into QColor."""
+    """Convert stored color markers back to QColor."""
     if isinstance(value, dict):
         if "__qcolor__" in value and len(value) == 1:
             return QColor(value["__qcolor__"])
@@ -47,18 +46,66 @@ def _from_jsonable(value):
     return value
 
 
+def _node_in_tree(node):
+    """True if node is in the active document's tree."""
+    if not node:
+        return False
+    try:
+        doc = Krita.instance().activeDocument()
+        if not doc:
+            return False
+        def find(n):
+            if n == node:
+                return True
+            for c in n.childNodes():
+                if find(c):
+                    return True
+            return False
+        return find(doc.rootNode())
+    except Exception:
+        return False
+
+
+def _node_in_any_document(node):
+    """True if node is in any open document's tree, active or not."""
+    if not node:
+        return False
+    try:
+        for doc in Krita.instance().documents():
+            if doc is None:
+                continue
+            try:
+                def find(n):
+                    if n == node:
+                        return True
+                    for c in n.childNodes():
+                        if find(c):
+                            return True
+                    return False
+                if find(doc.rootNode()):
+                    return True
+            except Exception:
+                continue
+        return False
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # Data model
 # ---------------------------------------------------------------------------
 
 class FilterStep:
-    def __init__(self, internal, display=None, properties=None):
+    """One filter in a preset: internal name, display name, properties, uid."""
+    def __init__(self, internal, display=None, properties=None, uid=None):
         self.internal = internal
         self.display = display or polish_filter_name(internal)
         self.properties = properties or {}
+        self.uid = uid or uuid.uuid4().hex
 
     def to_dict(self):
         return {
+            "uid": self.uid,
             "internal": self.internal,
             "display": self.display,
             "properties": _to_jsonable(self.properties),
@@ -66,10 +113,16 @@ class FilterStep:
 
     @staticmethod
     def from_dict(d):
-        return FilterStep(d["internal"], d.get("display"), d.get("properties", {}))
+        return FilterStep(
+            d["internal"],
+            d.get("display"),
+            d.get("properties", {}),
+            d.get("uid"),
+        )
 
 
 class Preset:
+    """Named ordered list of FilterSteps."""
     def __init__(self, name, steps=None):
         self.name = name
         self.steps = steps or []
@@ -87,6 +140,7 @@ class Preset:
 # ---------------------------------------------------------------------------
 
 class PresetStore:
+    """Load/save presets.json."""
     def __init__(self, path=PRESETS_PATH):
         self.path = path
         self.presets = []
@@ -104,8 +158,10 @@ class PresetStore:
 
     def save(self):
         data = [p.to_dict() for p in self.presets]
-        with open(self.path, "w", encoding="utf-8") as f:
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
+        os.replace(tmp, self.path)
 
 
 # ---------------------------------------------------------------------------
@@ -113,7 +169,7 @@ class PresetStore:
 # ---------------------------------------------------------------------------
 
 class PresetTree(QTreeWidget):
-    """Top-level reorder only. Syncs store after the drop has settled."""
+    """Preset list; reorders top-level items via InternalMove."""
     def __init__(self, on_reordered, on_drag_state, parent=None):
         super().__init__(parent)
         self._on_reordered = on_reordered
@@ -152,43 +208,195 @@ class PresetTree(QTreeWidget):
 
 
 class CueList(QListWidget):
-    """Reorder cue; sync manager after the drop has settled."""
+    """Cue list; custom drag carrying only step uid, plus drop indicator."""
+    MIME = "application/x-krita-filter-presets-cue"
+
     def __init__(self, on_reordered, parent=None):
         super().__init__(parent)
         self._on_reordered = on_reordered
-        self.setDragDropMode(QListWidget.InternalMove)
+        self._drag_uid = None
+        self._drop_row = None
+        self.setDragDropMode(QListWidget.DragDrop)
         self.setDefaultDropAction(Qt.MoveAction)
         self.setSelectionMode(QListWidget.SingleSelection)
+        self.setAcceptDrops(True)
+        self.viewport().setAcceptDrops(True)
+
+    def startDrag(self, actions):
+        item = self.currentItem()
+        if not item:
+            return
+        step = item.data(Qt.UserRole)
+        if step is None:
+            return
+        self._drag_uid = step.uid
+        drag = QDrag(self)
+        mime = QMimeData()
+        mime.setData(self.MIME, step.uid.encode("utf-8"))
+        drag.setMimeData(mime)
+        try:
+            drag.exec_(Qt.MoveAction)
+        finally:
+            self._drag_uid = None
+            self._drop_row = None
+            self.viewport().update()
+
+    def _uid_from_event(self, event):
+        mime = event.mimeData()
+        if not mime or not mime.hasFormat(self.MIME):
+            return None
+        try:
+            return bytes(mime.data(self.MIME)).decode("utf-8")
+        except Exception:
+            return None
+
+    def _gap_index(self, pos):
+        """Gap index under cursor: 0 above first item, count() below last."""
+        row = self.indexAt(pos).row()
+        if row < 0:
+            return self.count()
+        rect = self.visualItemRect(self.item(row))
+        if pos.y() > rect.center().y():
+            return row + 1
+        return row
+
+    def _dragged_row_for(self, uid):
+        for i in range(self.count()):
+            it = self.item(i)
+            s = it.data(Qt.UserRole) if it else None
+            if s is not None and s.uid == uid:
+                return i
+        return None
+
+    def dragEnterEvent(self, event):
+        if event.mimeData() and event.mimeData().hasFormat(self.MIME):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        uid = self._uid_from_event(event)
+        if not uid or self._dragged_row_for(uid) is None:
+            event.ignore()
+            self._drop_row = None
+            self.viewport().update()
+            return
+        self._drop_row = self._gap_index(event.pos())
+        self.viewport().update()
+        event.acceptProposedAction()
+
+    def dragLeaveEvent(self, event):
+        self._drop_row = None
+        self.viewport().update()
+        super().dragLeaveEvent(event)
 
     def dropEvent(self, event):
-        super().dropEvent(event)
-        QTimer.singleShot(0, self._sync)
+        uid = self._uid_from_event(event)
+        self._drop_row = None
+        self.viewport().update()
+        if not uid:
+            event.ignore()
+            return
+        dragged = self._dragged_row_for(uid)
+        if dragged is None:
+            event.ignore()
+            return
+        gap = self._gap_index(event.pos())
+        # Gap is in pre-removal list; adjust for removing dragged item first.
+        target = gap - 1 if gap > dragged else gap
+        current = []
+        for i in range(self.count()):
+            it = self.item(i)
+            s = it.data(Qt.UserRole) if it else None
+            if s is None or s.uid == uid:
+                continue
+            current.append(s.uid)
+        target = max(0, min(target, len(current)))
+        current.insert(target, uid)
+        event.acceptProposedAction()
+        self._on_reordered(current)
 
-    def _sync(self):
-        labels = [self.item(i).text() for i in range(self.count())]
-        self._on_reordered(labels)
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._drop_row is None:
+            return
+        painter = QPainter(self.viewport())
+        pen = QPen(QColor(0, 120, 215))
+        pen.setWidth(2)
+        painter.setPen(pen)
+        if self.count() == 0:
+            y = 0
+        elif self._drop_row >= self.count():
+            y = self.visualItemRect(self.item(self.count() - 1)).bottom()
+        else:
+            y = self.visualItemRect(self.item(self._drop_row)).top()
+        painter.drawLine(QPoint(2, y), QPoint(self.viewport().width() - 2, y))
+        painter.end()
+
+
+# ---------------------------------------------------------------------------
+# Cue storage
+# ---------------------------------------------------------------------------
+
+class CueEntry:
+    """One cue step plus its mask node and visibility."""
+    def __init__(self, step, mask=None, visible=True):
+        self.step = step
+        self.mask = mask
+        self.visible = visible
+
+    def apply_visibility(self):
+        if self.mask is not None:
+            try:
+                self.mask.setVisible(self.visible)
+            except RuntimeError:
+                pass
 
 
 class TemporaryMaskManager:
+    """Owns the temporary filter masks created for a session."""
     def __init__(self):
-        self.cue_steps = []
-        self.mask_nodes = []
+        self.entries = []
         self.target_node = None
+        self._refresh_suspended = 0
+        self._refresh_pending = False
 
     def clear(self):
-        self._destroy_all_masks()
-        self.cue_steps.clear()
-        self.mask_nodes.clear()
-        self.target_node = None
+        node = self.target_node
+        with self.suspend_refresh():
+            if node is not None and self._only_our_children(node):
+                node.setChildNodes([])
+            else:
+                self._destroy_all_masks()
+            self.entries.clear()
+            self.target_node = None
+        self._refresh()
+
+    def _only_our_children(self, node):
+        """True if node's children are exactly our masks (count + type)."""
+        try:
+            children = node.childNodes()
+        except Exception:
+            return False
+        if len(children) != len(self.entries):
+            return False
+        for c in children:
+            try:
+                if c.type() != "filtermask":
+                    return False
+            except Exception:
+                return False
+        return True
 
     def set_target(self, node):
         self.target_node = node
 
     def load_from_steps(self, steps, node):
-        self.clear()
-        self.target_node = node
-        for step in steps:
-            self._create_mask_for_step(step)
+        with self.suspend_refresh():
+            self.clear()
+            self.target_node = node
+            for step in steps:
+                self._create_mask_for_step(step)
 
     def add_step(self, step):
         if not self.target_node:
@@ -196,12 +404,71 @@ class TemporaryMaskManager:
         return self._create_mask_for_step(step)
 
     def remove_at(self, index):
-        if 0 <= index < len(self.cue_steps):
-            self._destroy_mask_at(index)
-            del self.cue_steps[index]
-            del self.mask_nodes[index]
+        if 0 <= index < len(self.entries):
+            with self.suspend_refresh():
+                self._destroy_mask_at(index)
+                del self.entries[index]
 
-    def _create_mask_for_step(self, step):
+    def entry_for_step(self, step):
+        for e in self.entries:
+            if e.step is step:
+                return e
+        return None
+
+    def set_visible(self, entry, visible):
+        if entry.visible == visible:
+            return
+        entry.visible = visible
+        entry.apply_visibility()
+        self._refresh()
+
+    def refresh_order_from(self, new_entries):
+        """Reorder masks in the layer stack."""
+        node = self.target_node
+        if not node:
+            return
+        self.entries = list(new_entries)
+        with self.suspend_refresh():
+            if self._only_our_children(node):
+                masks = [e.mask for e in self.entries if e.mask is not None]
+                node.setChildNodes(masks)
+            else:
+                steps = [e.step for e in self.entries]
+                vis = [e.visible for e in self.entries]
+                self._destroy_all_masks()
+                self.entries.clear()
+                self.target_node = node
+                for step, v in zip(steps, vis):
+                    self._create_mask_for_step(step, visible=v)
+            for e in self.entries:
+                e.apply_visibility()
+        self._refresh()
+
+    class _Suspend:
+        def __init__(self, mgr):
+            self.mgr = mgr
+        def __enter__(self):
+            self.mgr._refresh_suspended += 1
+            return self
+        def __exit__(self, *exc):
+            self.mgr._refresh_suspended -= 1
+            if self.mgr._refresh_suspended == 0 and self.mgr._refresh_pending:
+                self.mgr._refresh_pending = False
+                self.mgr._refresh()
+            return False
+
+    def suspend_refresh(self):
+        return TemporaryMaskManager._Suspend(self)
+
+    def _refresh(self):
+        if self._refresh_suspended > 0:
+            self._refresh_pending = True
+            return
+        doc = Krita.instance().activeDocument()
+        if doc:
+            doc.refreshProjection()
+
+    def _create_mask_for_step(self, step, visible=True):
         app = Krita.instance()
         doc = app.activeDocument()
         if not doc or not self.target_node:
@@ -220,37 +487,84 @@ class TemporaryMaskManager:
         sel.select(0, 0, doc.width(), doc.height(), 255)
         mask = doc.createFilterMask(step.display, filt, sel)
         self.target_node.addChildNode(mask, None)
-        self.cue_steps.append(step)
-        self.mask_nodes.append(mask)
-        doc.refreshProjection()
+        entry = CueEntry(step, mask, visible)
+        entry.apply_visibility()
+        self.entries.append(entry)
+        self._refresh()
         return mask
 
     def _destroy_mask_at(self, index):
-        node = self.mask_nodes[index]
-        if node and node.parentNode():
-            node.parentNode().removeChildNode(node)
-        app = Krita.instance()
-        doc = app.activeDocument()
-        if doc:
-            doc.refreshProjection()
+        node = self.entries[index].mask
+        if node is not None:
+            try:
+                parent = node.parentNode()
+            except RuntimeError:
+                parent = None
+            if parent is not None:
+                try:
+                    parent.removeChildNode(node)
+                except RuntimeError:
+                    pass
+        self._refresh()
 
     def _destroy_all_masks(self):
-        for i in range(len(self.mask_nodes) - 1, -1, -1):
+        for i in range(len(self.entries) - 1, -1, -1):
             self._destroy_mask_at(i)
 
 
 # ---------------------------------------------------------------------------
-# Dialog-close detection (replaces the 200 ms poll)
+# Recording session
+# ---------------------------------------------------------------------------
+
+class RecordingSession:
+    """State owned while Record/Edit/Preview is on: target layer, preset, masks."""
+    def __init__(self, target_node, preset):
+        self.target_node = target_node
+        self.preset = preset
+        self.mask_mgr = TemporaryMaskManager()
+        self.mask_mgr.set_target(target_node)
+        if preset:
+            self.mask_mgr.load_from_steps(preset.steps, target_node)
+
+    def rebind(self, preset):
+        if preset is self.preset:
+            return
+        self.preset = preset
+        self.mask_mgr.clear()
+        self.mask_mgr.set_target(self.target_node)
+        if preset:
+            self.mask_mgr.load_from_steps(preset.steps, self.target_node)
+
+    def is_valid(self):
+        """True if the target is still a paint layer in the active document."""
+        node = self.target_node
+        if not node:
+            return False
+        try:
+            if node.type() != "paintlayer":
+                return False
+        except Exception:
+            return False
+        return _node_in_tree(node)
+
+    def abort(self):
+        """Drop masks. Remove from any tree the target lives in; skip removal
+        if the target is gone from all documents."""
+        if _node_in_any_document(self.target_node):
+            self.mask_mgr.clear()
+        else:
+            self.mask_mgr.entries.clear()
+            self.mask_mgr.target_node = None
+        self.target_node = None
+        self.preset = None
+
+
+# ---------------------------------------------------------------------------
+# Dialog-close detection
 # ---------------------------------------------------------------------------
 
 class DialogCloseWatcher(QObject):
-    """
-    Watches for the disappearance of Krita's filter / layer-properties dialog.
-    Uses the same visibility scan as the old poll, but reacts only to window
-    events (Close / Hide / Destroy / WindowDeactivate) instead of polling.
-    A single delayed safety check is kept as a backstop in case the event is
-    missed; it is not a loop.
-    """
+    """Fires callback when Krita's filter/layer-properties dialog disappears."""
     def __init__(self, callback, parent=None):
         super().__init__(parent)
         self.callback = callback
@@ -309,12 +623,10 @@ class FilterPresetsDialog(QDialog):
 
         self.store = PresetStore()
         self.store.load()
-        self.mask_mgr = TemporaryMaskManager()
-        self.recording = False
-        self.recording_target_node = None
+        self.session = None
         self._suppress_rebind = False
-        self.recording_preset = None
         self._pending_watcher = None
+        self._refreshing_cue = False
 
         self._build_ui()
         self._refresh_preset_list()
@@ -326,7 +638,6 @@ class FilterPresetsDialog(QDialog):
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
 
-        # Main area
         main_frame = QFrame()
         main_frame.setFrameShape(QFrame.StyledPanel)
         main_layout = QVBoxLayout(main_frame)
@@ -340,7 +651,7 @@ class FilterPresetsDialog(QDialog):
         self.btn_create = QPushButton("Create a New Preset")
         self.btn_rename = QPushButton("Rename")
         self.btn_remove = QPushButton("Remove")
-        self.chk_record = QCheckBox("Recording/Edit")
+        self.chk_record = QCheckBox("Record/Edit/Preview")
         btn_row.addWidget(self.btn_apply)
         btn_row.addWidget(self.btn_create)
         btn_row.addWidget(self.btn_rename)
@@ -349,7 +660,7 @@ class FilterPresetsDialog(QDialog):
         btn_row.addWidget(self.chk_record)
         main_layout.addLayout(btn_row)
         preset_hint = QLabel(
-            "While Recording/Edit is on, the plugin targets the paint layer that was active when you enabled it. "
+            "While Record/Edit/Preview is on, the plugin targets the paint layer that was active when you enabled it. "
             "Apply This otherwise uses the current paint layer.\n"
             "Apply This flattens the layer. Filters that sample neighbors (blur, edge, sharpen) can look slightly different on transparent edges after flatten. This is Krita’s behavior."
         )
@@ -359,7 +670,6 @@ class FilterPresetsDialog(QDialog):
 
         root.addWidget(main_frame, 1)
 
-        # Recording area — fixed height; only the preset area stretches
         self.record_frame = QFrame()
         self.record_frame.setFrameShape(QFrame.StyledPanel)
         self.record_frame.setFixedHeight(self.RECORD_HEIGHT)
@@ -372,7 +682,7 @@ class FilterPresetsDialog(QDialog):
         self.cue_list = CueList(self._on_cue_reordered)
         cue_layout.addWidget(self.cue_list)
         cue_btn_row = QHBoxLayout()
-        self.btn_confirm = QPushButton("Confirm the Preset")
+        self.btn_confirm = QPushButton("Save the Preset")
         self.btn_remove_filter = QPushButton("Remove Selected Filter")
         cue_btn_row.addWidget(self.btn_confirm)
         cue_btn_row.addWidget(self.btn_remove_filter)
@@ -410,6 +720,7 @@ class FilterPresetsDialog(QDialog):
         self.btn_run.clicked.connect(self.on_run_filter)
         self.preset_tree.currentItemChanged.connect(self.on_preset_selection_changed)
         self.preset_tree.itemClicked.connect(self.on_preset_item_clicked)
+        self.cue_list.itemChanged.connect(self.on_cue_item_changed)
 
         self._populate_filter_catalog()
 
@@ -425,10 +736,11 @@ class FilterPresetsDialog(QDialog):
             if not names:
                 continue
             parent = QTreeWidgetItem([cat])
-            parent.setFlags(Qt.ItemIsEnabled)  # not selectable
+            parent.setFlags(Qt.ItemIsEnabled)
+            parent.setData(0, Qt.UserRole, {"kind": "category"})
             for n in sorted(names):
                 child = QTreeWidgetItem([polish_filter_name(n)])
-                child.setData(0, Qt.UserRole, n)
+                child.setData(0, Qt.UserRole, {"kind": "filter", "internal": n})
                 child.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 parent.addChild(child)
             self.filter_tree.addTopLevelItem(parent)
@@ -439,22 +751,29 @@ class FilterPresetsDialog(QDialog):
         for preset in self.store.presets:
             top = QTreeWidgetItem([preset.name])
             top.setData(0, Qt.UserRole, preset)
-            # Selectable and draggable, but not a drop target for children
             top.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled)
             for step in reversed(preset.steps):
                 child = QTreeWidgetItem([step.display])
-                # Display only — top of stack first, matching the cue
                 child.setFlags(Qt.ItemIsEnabled)
                 top.addChild(child)
             self.preset_tree.addTopLevelItem(top)
             top.setExpanded(True)
 
     def _refresh_cue_list(self):
-        self.cue_list.clear()
-        # Display top-of-stack first, matching Krita's layer docker.
-        # Stored order remains bottom-to-top (application order).
-        for step in reversed(self.mask_mgr.cue_steps):
-            self.cue_list.addItem(step.display)
+        self._refreshing_cue = True
+        try:
+            self.cue_list.clear()
+            if not self.session:
+                return
+            # Top-of-stack first in UI; entries stay bottom-to-top.
+            for entry in reversed(self.session.mask_mgr.entries):
+                item = QListWidgetItem(entry.step.display)
+                item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                item.setData(Qt.UserRole, entry.step)
+                item.setCheckState(Qt.Checked if entry.visible else Qt.Unchecked)
+                self.cue_list.addItem(item)
+        finally:
+            self._refreshing_cue = False
 
     def _selected_preset_item(self):
         item = self.preset_tree.currentItem()
@@ -469,6 +788,9 @@ class FilterPresetsDialog(QDialog):
         return item.data(0, Qt.UserRole) if item else None
 
     def _get_active_paint_layer(self):
+        """Return (doc, node) if the active node is an unlocked paint layer;
+        otherwise (doc, None). Locked layers are rejected here along with
+        non-paint layers (groups, vectors, etc.)."""
         app = Krita.instance()
         doc = app.activeDocument()
         if not doc:
@@ -476,40 +798,32 @@ class FilterPresetsDialog(QDialog):
         node = doc.activeNode()
         if not node or node.type() != "paintlayer":
             return doc, None
+        try:
+            if node.locked():
+                return doc, None
+        except Exception:
+            pass
         return doc, node
 
-    def _target_still_valid(self):
-        """True if the recording target is still a paint layer in the document."""
-        node = self.recording_target_node
-        if not node:
-            return False
+    def _restore_active(self, node):
+        """Re-select the paint layer as active node."""
+        if node is None:
+            return
+        doc = Krita.instance().activeDocument()
+        if not doc:
+            return
         try:
-            if node.type() != "paintlayer":
-                return False
-            doc = Krita.instance().activeDocument()
-            if not doc:
-                return False
-            # Walk the tree; a deleted node will not be found
-            def find(n):
-                if n == node:
-                    return True
-                for c in n.childNodes():
-                    if find(c):
-                        return True
-                return False
-            return find(doc.rootNode())
+            doc.setActiveNode(node)
         except Exception:
-            return False
+            pass
 
     def _abort_if_target_gone(self):
-        if not self.recording:
+        if not self.session:
             return False
-        if self._target_still_valid():
+        if self.session.is_valid():
             return False
-        self.mask_mgr.clear()
-        self.recording = False
-        self.recording_target_node = None
-        self.recording_preset = None
+        self.session.abort()
+        self.session = None
         self.chk_record.setChecked(False)
         self.cue_list.clear()
         QMessageBox.warning(
@@ -520,26 +834,76 @@ class FilterPresetsDialog(QDialog):
 
     # ---- Apply This ----
 
+    def _flatten_keeping_foreign_masks(self, doc, node, steps):
+        """Apply steps via flatten_layer, keeping the layer's pre-existing
+        children (transparency/selection/user filter masks) intact."""
+        foreign = list(node.childNodes())
+        layer_name = node.name()
+        parent = node.parentNode()
+
+        for c in foreign:
+            try:
+                node.removeChildNode(c)
+            except Exception:
+                pass
+        doc.refreshProjection()
+
+        temp_mgr = TemporaryMaskManager()
+        temp_mgr.set_target(node)
+        for step in steps:
+            temp_mgr.add_step(step)
+
+        doc.setActiveNode(node)
+        Krita.instance().action("flatten_layer").trigger()
+        doc.refreshProjection()
+
+        # flatten_layer replaces the paint layer node. Re-find by name+parent.
+        target = node
+        try:
+            still_there = target.parentNode() is not None
+        except Exception:
+            still_there = False
+        if not still_there:
+            target = None
+            if parent is not None:
+                try:
+                    for c in parent.childNodes():
+                        if c.type() == "paintlayer" and c.name() == layer_name:
+                            target = c
+                            break
+                except Exception:
+                    pass
+            if target is None:
+                active = doc.activeNode()
+                if active and active.type() == "paintlayer":
+                    target = active
+
+        if target is not None:
+            for c in foreign:
+                try:
+                    target.addChildNode(c, None)
+                except Exception:
+                    pass
+            self._restore_active(target)
+
     def on_apply(self):
         preset = self._selected_preset()
         if not preset:
             QMessageBox.information(self, "No selection", "Select a preset first.")
-            return
-        if self.recording and self._abort_if_target_gone():
             return
         steps = list(preset.steps)
         if not steps:
             QMessageBox.information(self, "Empty", "Nothing to apply.")
             return
 
-        if self.recording and self.recording_target_node:
-            node = self.recording_target_node
-            doc = Krita.instance().activeDocument()
-        else:
-            doc, node = self._get_active_paint_layer()
-
+        doc, node = self._get_active_paint_layer()
         if not node or node.type() != "paintlayer":
-            QMessageBox.warning(self, "No layer", "Select a paint layer.")
+            QMessageBox.warning(
+                self, "No layer",
+                "Select a paint layer.\n"
+                "(Filter Presets doesn't work for locked layers, group layers, "
+                "vector layers, filter layers/masks, etc.)"
+            )
             return
 
         reply = QMessageBox.question(
@@ -550,29 +914,9 @@ class FilterPresetsDialog(QDialog):
         if reply != QMessageBox.Yes:
             return
 
-        app = Krita.instance()
+        self._flatten_keeping_foreign_masks(doc, node, steps)
 
-        if self.recording and self.mask_mgr.mask_nodes:
-            doc.setActiveNode(node)
-            app.action("flatten_layer").trigger()
-            doc.refreshProjection()
-            self.mask_mgr.cue_steps.clear()
-            self.mask_mgr.mask_nodes.clear()
-            self.mask_mgr.set_target(node)
-            self.mask_mgr.load_from_steps(preset.steps, node)
-            self._refresh_cue_list()
-        else:
-            temp_mgr = TemporaryMaskManager()
-            temp_mgr.set_target(node)
-            for step in steps:
-                temp_mgr.add_step(step)
-            doc.setActiveNode(node)
-            app.action("flatten_layer").trigger()
-            doc.refreshProjection()
-
-        QMessageBox.information(self, "Done", f"Applied '{preset.name}'. Use Ctrl+Z to undo.")
-
-    # ---- Create / Remove ----
+    # ---- Create / Rename / Remove ----
 
     def on_create(self):
         name, ok = QInputDialog.getText(self, "New Preset", "Preset name:")
@@ -582,10 +926,10 @@ class FilterPresetsDialog(QDialog):
             self.store.save()
             self._refresh_preset_list()
             self._select_preset(new_preset)
-            # Switch the recording session to the new empty preset
-            if self.recording:
-                self.recording_preset = None
-                self._rebind_recording_to_current()
+            if self.session:
+                self.session.rebind(new_preset)
+                self._restore_active(self.session.target_node)
+                self._refresh_cue_list()
 
     def on_rename(self):
         preset = self._selected_preset()
@@ -606,8 +950,7 @@ class FilterPresetsDialog(QDialog):
         if order:
             self.store.presets = order
             self.store.save()
-        # Restore selection to the preset we dragged, without rebinding
-        target = dragged_preset or self.recording_preset
+        target = dragged_preset or (self.session.preset if self.session else None)
         if target:
             self._select_preset(target)
 
@@ -617,31 +960,11 @@ class FilterPresetsDialog(QDialog):
         if not current or current.parent():
             return
         preset = current.data(0, Qt.UserRole)
-        if preset is self.recording_preset:
+        if not self.session:
             return
-        self._rebind_recording_to_current()
-
-    def _rebind_recording_to_current(self):
-        if not self.recording:
+        if preset is self.session.preset:
             return
-        node = self.recording_target_node
-        if not node:
-            return
-        current = self.preset_tree.currentItem()
-        if not current:
-            return
-        top = current
-        while top.parent():
-            top = top.parent()
-        preset = top.data(0, Qt.UserRole)
-        if preset is self.recording_preset:
-            return
-        self.recording_preset = preset
-        self.mask_mgr.clear()
-        self.mask_mgr.set_target(node)
-        if preset:
-            self.mask_mgr.load_from_steps(preset.steps, node)
-        self._refresh_cue_list()
+        self._rebind_session(preset)
 
     def on_remove_preset(self):
         item = self._selected_preset_item()
@@ -650,58 +973,61 @@ class FilterPresetsDialog(QDialog):
         preset = item.data(0, Qt.UserRole)
         if QMessageBox.question(self, "Remove", f"Remove '{preset.name}'?") != QMessageBox.Yes:
             return
-        was_recording = self.recording
-        if was_recording and self.mask_mgr.target_node:
-            self.mask_mgr.clear()
-            self.cue_list.clear()
+        was_recording = self.session is not None
+        target = self.session.target_node if self.session else None
         idx = self.store.presets.index(preset)
         self.store.presets.remove(preset)
         self.store.save()
         self._refresh_preset_list()
         if self.store.presets:
-            new_idx = max(0, idx - 1)
-            top = self.preset_tree.topLevelItem(new_idx)
+            top = self.preset_tree.topLevelItem(max(0, idx - 1))
             if top:
-                self.preset_tree.setCurrentItem(top)
+                self._select_preset(top.data(0, Qt.UserRole))
         if was_recording:
+            self.session.abort()
+            self.session = None
             self.chk_record.setChecked(False)
-            self.chk_record.setChecked(True)
+            self.cue_list.clear()
+            self._restore_active(target)
 
     # ---- Recording session ----
 
     def _select_preset(self, preset):
-        """Select a preset without triggering a recording rebind."""
         self._suppress_rebind = True
-        for i in range(self.preset_tree.topLevelItemCount()):
-            item = self.preset_tree.topLevelItem(i)
-            if item.data(0, Qt.UserRole) is preset:
-                self.preset_tree.setCurrentItem(item)
-                item.setExpanded(True)
-                break
-        self._suppress_rebind = False
-
-    def _on_cue_reordered(self, labels):
-        if len(labels) != len(self.mask_mgr.cue_steps):
-            return
-        # Visual list is top-of-stack first; reverse to application order
-        labels = list(reversed(labels))
-        remaining = list(self.mask_mgr.cue_steps)
-        new_steps = []
-        for label in labels:
-            for i, step in enumerate(remaining):
-                if step.display == label:
-                    new_steps.append(step)
-                    remaining.pop(i)
+        try:
+            for i in range(self.preset_tree.topLevelItemCount()):
+                item = self.preset_tree.topLevelItem(i)
+                if item.data(0, Qt.UserRole) is preset:
+                    self.preset_tree.setCurrentItem(item)
+                    item.setExpanded(True)
                     break
-        if len(new_steps) != len(self.mask_mgr.cue_steps):
+        finally:
+            self._suppress_rebind = False
+
+    def _rebind_session(self, preset):
+        if not self.session:
             return
-        node = self.mask_mgr.target_node
-        if not node:
+        self.session.rebind(preset)
+        self._restore_active(self.session.target_node)
+        self._refresh_cue_list()
+
+    def _on_cue_reordered(self, uids):
+        # uids arrive top-of-stack first; reverse to application order.
+        if not self.session:
             return
-        self.mask_mgr.clear()
-        self.mask_mgr.set_target(node)
-        for step in new_steps:
-            self.mask_mgr.add_step(step)
+        if len(uids) != len(self.session.mask_mgr.entries):
+            return
+        by_uid = {e.step.uid: e for e in self.session.mask_mgr.entries}
+        new_entries = []
+        for uid in reversed(uids):
+            src = by_uid.get(uid)
+            if src is None:
+                return
+            new_entries.append(src)
+        if len(new_entries) != len(self.session.mask_mgr.entries):
+            return
+        self.session.mask_mgr.refresh_order_from(new_entries)
+        self._restore_active(self.session.target_node)
         self._refresh_cue_list()
 
     def on_preset_item_clicked(self, item, column):
@@ -709,57 +1035,55 @@ class FilterPresetsDialog(QDialog):
             return
         parent = item.parent()
         preset = parent.data(0, Qt.UserRole)
-        self._suppress_rebind = True
-        self.preset_tree.setCurrentItem(parent)
-        self._suppress_rebind = False
-        # If this is a different preset, switch the session to it
-        if self.recording and preset is not self.recording_preset:
-            self.recording_preset = None  # force rebind
-            self._rebind_recording_to_current()
+        self._select_preset(preset)
+        if self.session and preset is not self.session.preset:
+            self._rebind_session(preset)
 
     def on_recording_toggled(self, checked):
         if checked:
             doc, node = self._get_active_paint_layer()
             if not node:
-                QMessageBox.warning(self, "No layer", "Select a paint layer first.")
+                QMessageBox.warning(
+                    self, "No layer",
+                    "Select a paint layer.\n"
+                    "(Filter Presets doesn't work for locked layers, group layers, "
+                    "vector layers, filter layers/masks, etc.)"
+                )
                 self.chk_record.setChecked(False)
                 return
-            self.recording_target_node = node
             preset = self._selected_preset()
-            self.recording_preset = preset
-            self.mask_mgr.set_target(node)
-            if preset:
-                self.mask_mgr.load_from_steps(preset.steps, node)
-            else:
-                self.mask_mgr.clear()
-                self.mask_mgr.set_target(node)
-            self.recording = True
+            self.session = RecordingSession(node, preset)
+            self._restore_active(node)
             self.record_frame.setEnabled(True)
+            self.btn_apply.setEnabled(False)
             self._refresh_cue_list()
         else:
-            self.mask_mgr.clear()
-            self.recording = False
-            self.recording_target_node = None
-            self.recording_preset = None
+            target = self.session.target_node if self.session else None
+            if self.session:
+                self.session.abort()
+            self.session = None
+            self._restore_active(target)
             self.record_frame.setEnabled(False)
+            self.btn_apply.setEnabled(True)
             self.cue_list.clear()
 
     def on_run_filter(self):
-        """Create a temporary mask, open its properties, and always keep it
-        once the dialog closes. User removes unwanted steps via the cue."""
-        if not self.recording:
+        """Add a temp filter mask, open native dialog; capture config on close."""
+        if not self.session:
             return
         if self._abort_if_target_gone():
             return
-        item = self.filter_tree.currentItem()
-        if not item or not item.parent():
-            return  # must be a filter, not a category
-        internal = item.data(0, Qt.UserRole)
+        if self._pending_watcher is not None:
+            return
+        data = self.filter_tree.currentItem().data(0, Qt.UserRole) if self.filter_tree.currentItem() else None
+        if not data or data.get("kind") != "filter":
+            return
+        internal = data.get("internal")
         if not internal:
             return
         step = FilterStep(internal)
 
-        mask = self.mask_mgr.add_step(step)
+        mask = self.session.mask_mgr.add_step(step)
         if not mask:
             return
         self._refresh_cue_list()
@@ -771,50 +1095,52 @@ class FilterPresetsDialog(QDialog):
         doc.setActiveNode(mask)
         app.action("layer_properties").trigger()
 
-        # After the dialog closes, capture whatever configuration is on the mask
         def capture_later():
             try:
                 filt = mask.filter()
                 if filt:
                     props = filt.configuration().properties()
                     step.properties = dict(props) if props else {}
-            except Exception:
+            except RuntimeError:
                 pass
-            # Restore the paint layer as the active node
-            if self.recording_target_node and doc:
-                try:
-                    doc.setActiveNode(self.recording_target_node)
-                except Exception:
-                    pass
+            if self.session and self.session.target_node:
+                self._restore_active(self.session.target_node)
             self._refresh_cue_list()
             self.raise_()
             self.activateWindow()
             self._pending_watcher = None
 
-        # Event-driven detection (same visibility criteria as the old poll)
         watcher = DialogCloseWatcher(capture_later, parent=self)
         self._pending_watcher = watcher
         QApplication.instance().installEventFilter(watcher)
 
-        # Safety net: if the event was missed, force a single check after 2 s
         def safety():
             if self._pending_watcher is watcher and not watcher._done:
                 if not watcher._matching_dialog_visible():
                     watcher._fire()
         QTimer.singleShot(2000, safety)
 
+    def on_cue_item_changed(self, item):
+        if self._refreshing_cue or not item or not self.session:
+            return
+        step = item.data(Qt.UserRole)
+        if step is None:
+            return
+        entry = self.session.mask_mgr.entry_for_step(step)
+        if entry is None:
+            return
+        self.session.mask_mgr.set_visible(entry, item.checkState() == Qt.Checked)
+
     def on_remove_filter(self):
         row = self.cue_list.currentRow()
-        if row < 0:
+        if row < 0 or not self.session:
             return
-        # Visual list is reversed relative to stored order
-        n = len(self.mask_mgr.cue_steps)
-        stored_index = n - 1 - row
-        self.mask_mgr.remove_at(stored_index)
+        n = len(self.session.mask_mgr.entries)
+        self.session.mask_mgr.remove_at(n - 1 - row)
         self._refresh_cue_list()
 
     def on_confirm(self):
-        if not self.recording:
+        if not self.session:
             return
         if self._abort_if_target_gone():
             return
@@ -823,8 +1149,9 @@ class FilterPresetsDialog(QDialog):
             QMessageBox.information(self, "No preset", "Select or create a preset first.")
             return
         preset.steps = [
-            FilterStep(s.internal, s.display, dict(s.properties))
-            for s in self.mask_mgr.cue_steps
+            FilterStep(e.step.internal, e.step.display, dict(e.step.properties), e.step.uid)
+            for e in self.session.mask_mgr.entries
+            if e.visible
         ]
         self.store.save()
         self._refresh_preset_list()
@@ -839,24 +1166,23 @@ class FilterPresetsDialog(QDialog):
                 pass
             self._pending_watcher = None
 
-    def closeEvent(self, event):
-        if self.recording or self.mask_mgr.mask_nodes:
-            self.mask_mgr.clear()
-            self.recording = False
-            self.recording_target_node = None
+    def _teardown_session(self):
+        if self.session:
+            self.session.abort()
+            self.session = None
         self._cleanup_watcher()
+
+    def closeEvent(self, event):
+        self._teardown_session()
         super().closeEvent(event)
 
     def reject(self):
-        if self.recording or self.mask_mgr.mask_nodes:
-            self.mask_mgr.clear()
-            self.recording = False
-            self.recording_target_node = None
-        self._cleanup_watcher()
+        self._teardown_session()
         super().reject()
 
 
 class FilterPresetsExtension(Extension):
+    """Krita extension entry point."""
     def __init__(self, parent):
         super().__init__(parent)
         self.dialog = None
@@ -869,7 +1195,6 @@ class FilterPresetsExtension(Extension):
         action.triggered.connect(self.show_dialog)
 
     def show_dialog(self):
-        # Parent to Krita's main window so the plugin closes with it
         qwin = None
         try:
             win = Krita.instance().activeWindow()
@@ -886,7 +1211,6 @@ class FilterPresetsExtension(Extension):
         self.dialog.raise_()
         self.dialog.activateWindow()
 
-        # Also close explicitly when Krita is shutting down
         if not getattr(self, "_quit_connected", False):
             try:
                 notifier = Krita.instance().notifier()
@@ -902,7 +1226,6 @@ class FilterPresetsExtension(Extension):
         if not dlg:
             return
         try:
-            # May already be deleted because it is parented to the main window
             dlg.close()
         except RuntimeError:
             pass
