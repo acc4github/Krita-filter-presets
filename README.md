@@ -4,6 +4,9 @@ A Krita plugin that lets you build, save, and apply presets made of ordered filt
 
 Built for Krita 5.3 (tested on 5.3.5). Requires Python's `PyQt5` (bundled with Krita) and standard library only — no external dependencies.
 
+<img width="720" height="677" alt="krita_DwupjiccaM" src="https://github.com/user-attachments/assets/5954a89c-28e8-4805-9352-35ffb47072f7" />
+
+
 ## What it does
 
 - **Presets** are named, ordered lists of filters. Order matters: filters apply from bottom to top, matching Krita's layer stack.
