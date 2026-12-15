@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import (
     QListWidget, QListWidgetItem, QPushButton, QCheckBox, QLabel,
     QMessageBox, QInputDialog, QFrame, QWidget, QApplication
 )
-from PyQt5.QtCore import Qt, QTimer
+from PyQt5.QtCore import Qt, QTimer, QObject, QEvent
 from PyQt5.QtGui import QColor
 import json
 import os
@@ -17,75 +17,9 @@ import os
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 PRESETS_PATH = os.path.join(PLUGIN_DIR, "presets.json")
 
-
-def polish_filter_name(raw_name: str) -> str:
-    specials = {
-        "gradientmap": "Gradient Map",
-        "hsvadjustment": "HSV Adjustment",
-        "brightnesscontrast": "Brightness/Contrast",
-        "colorbalance": "Color Balance",
-        "colortoalpha": "Color to Alpha",
-        "colortransfer": "Color Transfer",
-        "gaussian blur": "Gaussian Blur",
-        "gaussiannoisereducer": "Gaussian Noise Reducer",
-        "waveletnoisereducer": "Wavelet Noise Reducer",
-        "phongbumpmap": "Phong Bumpmap",
-        "indexcolors": "Index Colors",
-        "oilpaint": "Oil Paint",
-        "perchannel": "Color Adjustment Curves",
-        "smalltiles": "Small Tiles",
-        "roundcorners": "Round Corners",
-        "raindrops": "Raindrops",
-        "randompick": "Random Pick",
-    }
-    if raw_name in specials:
-        return specials[raw_name]
-    name = raw_name.replace("_", " ").replace("-", " ")
-    return " ".join(w.capitalize() for w in name.split())
-
-
-# Static category map, aligned with the official Filters manual.
-# Python API does not expose a filter's category, so unknown names fall under Other.
-# https://docs.krita.org/en/reference_manual/filters.html
-FILTER_CATEGORIES = {
-    "Adjust": [
-        "autocontrast", "brightnesscontrast", "burn", "colorbalance",
-        "crosschannel", "desaturate", "dodge", "hsvadjustment", "invert",
-        "levels", "perchannel", "threshold", "asc-cdl",
-    ],
-    "Artistic": [
-        "halftone", "indexcolors", "oilpaint", "pixelize", "posterize",
-        "raindrops", "roundcorners", "smalltiles",
-    ],
-    "Blur": [
-        "blur", "gaussian blur", "lens blur", "motion blur",
-    ],
-    "Colors": [
-        "colortoalpha", "colortransfer", "maximize", "minimize",
-    ],
-    "Edge Detection": [
-        "edge detection", "gaussianhighpass", "height to normal",
-        "bottom edge detections", "left edge detections",
-        "right edge detections", "top edge detections", "sobel",
-    ],
-    "Emboss": [
-        "emboss", "emboss all directions", "emboss horizontal and vertical",
-        "emboss horizontal only", "emboss laplascian", "emboss vertical only",
-    ],
-    "Enhance": [
-        "gaussiannoisereducer", "mean removal", "sharpen", "unsharp",
-        "waveletnoisereducer",
-    ],
-    "Map": [
-        "gradientmap", "normalize", "palettize", "phongbumpmap",
-    ],
-}
-
-def category_for(internal: str) -> str:
-    for cat, names in FILTER_CATEGORIES.items():
-        if internal in names:
-            return cat
-    return "Other"
+from .filter_catalog import (
+    FILTER_CATEGORIES, polish_filter_name, category_for
+)
 
 
 def _to_jsonable(value):
@@ -306,6 +240,59 @@ class TemporaryMaskManager:
 
 
 # ---------------------------------------------------------------------------
+# Dialog-close detection (replaces the 200 ms poll)
+# ---------------------------------------------------------------------------
+
+class DialogCloseWatcher(QObject):
+    """
+    Watches for the disappearance of Krita's filter / layer-properties dialog.
+    Uses the same visibility scan as the old poll, but reacts only to window
+    events (Close / Hide / Destroy / WindowDeactivate) instead of polling.
+    A single delayed safety check is kept as a backstop in case the event is
+    missed; it is not a loop.
+    """
+    def __init__(self, callback, parent=None):
+        super().__init__(parent)
+        self.callback = callback
+        self._done = False
+
+    def _matching_dialog_visible(self):
+        for w in QApplication.topLevelWidgets():
+            if not w or not w.isVisible():
+                continue
+            try:
+                obj = w.objectName() or ""
+                cls = w.metaObject().className()
+                if (obj == "FilterDialog" or
+                    cls in ("KisDlgFilter", "KisDlgAdjustmentLayer",
+                            "KisDlgLayerProperties")):
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _fire(self):
+        if self._done:
+            return
+        self._done = True
+        app = QApplication.instance()
+        if app:
+            try:
+                app.removeEventFilter(self)
+            except Exception:
+                pass
+        QTimer.singleShot(0, self.callback)
+
+    def eventFilter(self, obj, event):
+        if self._done:
+            return False
+        if event.type() in (QEvent.Close, QEvent.Hide, QEvent.Destroy, QEvent.WindowDeactivate):
+            if not self._matching_dialog_visible():
+                self._fire()
+        return False
+
+
+# ---------------------------------------------------------------------------
 # UI
 # ---------------------------------------------------------------------------
 
@@ -327,6 +314,7 @@ class FilterPresetsDialog(QDialog):
         self.recording_target_node = None
         self._suppress_rebind = False
         self.recording_preset = None
+        self._pending_watcher = None
 
         self._build_ui()
         self._refresh_preset_list()
@@ -529,14 +517,6 @@ class FilterPresetsDialog(QDialog):
             "The paint layer for this session is no longer available. Recording was stopped."
         )
         return True
-        app = Krita.instance()
-        doc = app.activeDocument()
-        if not doc:
-            return None, None
-        node = doc.activeNode()
-        if not node or node.type() != "paintlayer":
-            return doc, None
-        return doc, node
 
     # ---- Apply This ----
 
@@ -589,8 +569,6 @@ class FilterPresetsDialog(QDialog):
             doc.setActiveNode(node)
             app.action("flatten_layer").trigger()
             doc.refreshProjection()
-            temp_mgr.cue_steps.clear()
-            temp_mgr.mask_nodes.clear()
 
         QMessageBox.information(self, "Done", f"Applied '{preset.name}'. Use Ctrl+Z to undo.")
 
@@ -811,29 +789,19 @@ class FilterPresetsDialog(QDialog):
             self._refresh_cue_list()
             self.raise_()
             self.activateWindow()
+            self._pending_watcher = None
 
-        # Poll until the properties dialog is gone, then capture
-        polls = {"n": 0}
+        # Event-driven detection (same visibility criteria as the old poll)
+        watcher = DialogCloseWatcher(capture_later, parent=self)
+        self._pending_watcher = watcher
+        QApplication.instance().installEventFilter(watcher)
 
-        def poll():
-            polls["n"] += 1
-            dialog_open = False
-            for w in QApplication.topLevelWidgets():
-                if not w or not w.isVisible():
-                    continue
-                obj = w.objectName() or ""
-                cls = w.metaObject().className()
-                if obj == "FilterDialog" or cls in (
-                    "KisDlgFilter", "KisDlgAdjustmentLayer", "KisDlgLayerProperties"
-                ):
-                    dialog_open = True
-                    break
-            if dialog_open and polls["n"] < 150:
-                QTimer.singleShot(200, poll)
-            else:
-                capture_later()
-
-        QTimer.singleShot(400, poll)
+        # Safety net: if the event was missed, force a single check after 2 s
+        def safety():
+            if self._pending_watcher is watcher and not watcher._done:
+                if not watcher._matching_dialog_visible():
+                    watcher._fire()
+        QTimer.singleShot(2000, safety)
 
     def on_remove_filter(self):
         row = self.cue_list.currentRow()
@@ -863,11 +831,20 @@ class FilterPresetsDialog(QDialog):
         self._select_preset(preset)
         QMessageBox.information(self, "Saved", f"Preset '{preset.name}' updated.")
 
+    def _cleanup_watcher(self):
+        if self._pending_watcher:
+            try:
+                QApplication.instance().removeEventFilter(self._pending_watcher)
+            except Exception:
+                pass
+            self._pending_watcher = None
+
     def closeEvent(self, event):
         if self.recording or self.mask_mgr.mask_nodes:
             self.mask_mgr.clear()
             self.recording = False
             self.recording_target_node = None
+        self._cleanup_watcher()
         super().closeEvent(event)
 
     def reject(self):
@@ -875,6 +852,7 @@ class FilterPresetsDialog(QDialog):
             self.mask_mgr.clear()
             self.recording = False
             self.recording_target_node = None
+        self._cleanup_watcher()
         super().reject()
 
 
