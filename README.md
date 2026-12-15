@@ -74,5 +74,3 @@ GPL-3.0-or-later. See [LICENSE](LICENSE).
 Plugin by acc4commissions. Developed with assistance from Grok 4.7 (xAI) and DeepSeek (DeepSeek-V3). The overall architecture and behavior were checked by the author, but significant portions of the code were AI-written. Use at your own risk.
 
 Questions, bug reports, etc.: acc4commissions@gmail.com
-
-Repo: https://github.com/acc4github/krita-filter-presets
